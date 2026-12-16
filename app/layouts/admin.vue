@@ -71,6 +71,7 @@
       </div>
     </aside>
     <main class="admin-main">
+      <div class="admin-topbar"><AdminAdminNotificationBell /></div>
       <slot />
     </main>
   </div>
@@ -195,6 +196,8 @@ function tapAuditCorner() {
   background: #334155;
   color: white;
 }
+
+.admin-topbar { display: flex; justify-content: flex-end; margin-bottom: 1rem; }
 
 .admin-main {
   flex: 1;
