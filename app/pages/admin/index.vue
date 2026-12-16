@@ -1,6 +1,20 @@
 <template>
   <div>
     <h1 class="admin-page-title">Dashboard</h1>
+    <section class="overview" aria-labelledby="overview-title">
+      <div class="overview-heading">
+        <h2 id="overview-title">Organization overview</h2>
+        <button type="button" :disabled="loading" @click="refresh">Refresh</button>
+      </div>
+      <div class="metric-grid" :aria-busy="loading">
+        <NuxtLink v-for="metric in metrics" :key="metric.key" :to="metric.to" class="metric-card">
+          <span>{{ metric.label }}</span>
+          <strong>{{ values[metric.key] ?? (loading ? '…' : '—') }}</strong>
+          <small>{{ metric.detail }}</small>
+        </NuxtLink>
+      </div>
+      <p v-if="failed" role="status" class="overview-note">Some statistics are unavailable. Refresh to retry.</p>
+    </section>
     <div class="admin-cards">
       <NuxtLink to="/admin/events" class="admin-card">
         <font-awesome-icon :icon="['fas', 'calendar-days']" class="admin-card-icon" />
@@ -64,6 +78,7 @@
 </template>
 
 <script setup lang="ts">
+import { DEFAULT_SESSION } from "~/composables/useEducationReg";
 definePageMeta({ layout: 'admin', middleware: 'auth' });
 
 // Mirrors the layout's hidden Audit Log toggle (unlocked via the corner tap).
@@ -71,6 +86,81 @@ const auditUnlocked = ref(false);
 onMounted(() => {
   if (localStorage.getItem('nesfm-audit-unlocked') === '1') auditUnlocked.value = true;
 });
+
+const {$supabase} = useNuxtApp();
+const metrics = [
+  {key: 'members', label: 'Registered members', detail: 'All member records', to: '/admin/members'},
+  {key: 'pending', label: 'Pending applications', detail: 'New, unpaid, processing or accepted', to: '/admin/membership'},
+  {key: 'students', label: 'Confirmed Pathshala students', detail: 'Current configured session', to: '/admin/education-registrations'},
+  {key: 'events', label: 'Upcoming events', detail: 'One-time events, including today', to: '/admin/events'},
+  {key: 'rsvps', label: 'Upcoming event RSVPs', detail: 'Registration submissions, not attendees', to: '/admin/events'},
+  {key: 'education', label: 'Pending education registrations', detail: 'Current session: new, unpaid or processing', to: '/admin/education-registrations'},
+] as const;
+type MetricKey = typeof metrics[number]['key'];
+const values = ref<Partial<Record<MetricKey, number>>>({});
+const loading = ref(true);
+const failed = ref(false);
+
+async function refresh() {
+  loading.value = true;
+  failed.value = false;
+  values.value = {};
+  async function metric(key: MetricKey, task: () => Promise<number>) {
+    try { values.value[key] = await task(); }
+    catch { failed.value = true; }
+  }
+  async function count(query: PromiseLike<{count: number | null; error: unknown}>) {
+    const result = await query;
+    if (result.error || result.count === null) throw new Error('Count unavailable');
+    return result.count;
+  }
+  const today = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date());
+  const session = async () => {
+    const {data, error} = await $supabase.from('app_config').select('value').eq('key', 'education_current').maybeSingle();
+    if (error) throw error;
+    const value = data?.value;
+    return typeof value === 'string' && value ? value : value?.slug || DEFAULT_SESSION.slug;
+  };
+  const current = session();
+  const upcoming = async () => {
+    const ids: string[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const {data, error} = await $supabase.from('events').select('id,meta').gte('event_date', today).order('id').range(offset, offset + 499);
+      if (error) throw error;
+      for (const event of data ?? []) if (!event.meta?.recurrence) ids.push(String(event.id));
+      if (!data || data.length < 500) return ids;
+    }
+  };
+  const eventIds = upcoming();
+  try {
+    await Promise.all([
+      metric('members', () => count($supabase.from('members').select('id', {count: 'exact', head: true}))),
+      metric('pending', () => count($supabase.from('membership_applications').select('id', {count: 'exact', head: true}).in('status', ['new','unpaid','processing','accepted']))),
+      metric('education', async () => count($supabase.from('education_registrations').select('id', {count: 'exact', head: true}).eq('session', await current).in('status', ['new','unpaid','processing']))),
+      metric('students', async () => {
+        const slug = await current;
+        let total = 0;
+        for (let offset = 0; ; offset += 500) {
+          const {data, error} = await $supabase.from('education_registrations').select('responses->children').eq('session', slug).eq('status', 'confirmed').order('id').range(offset, offset + 499);
+          if (error) throw error;
+          for (const row of data ?? []) {
+            if (!Array.isArray(row.children)) throw new Error('Student count unavailable');
+            total += row.children.length;
+          }
+          if (!data || data.length < 500) return total;
+        }
+      }),
+      metric('events', async () => (await eventIds).length),
+      metric('rsvps', async () => {
+        const ids = await eventIds;
+        let total = 0;
+        for (let i = 0; i < ids.length; i += 50) total += await count($supabase.from('event_rsvps').select('id', {count: 'exact', head: true}).in('event_id', ids.slice(i, i + 50)));
+        return total;
+      }),
+    ]);
+  } finally { loading.value = false; }
+}
+onMounted(refresh);
 </script>
 
 <style scoped>
@@ -118,4 +208,16 @@ onMounted(() => {
   font-size: 0.8rem;
   color: #64748b;
 }
+
+.overview { margin-bottom: 1.75rem; }
+.overview-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .8rem; }
+.overview-heading h2 { font-size: 1.1rem; color: #1e293b; margin: 0; }
+.overview-heading button { padding: .45rem .8rem; border: 1px solid #cbd5e1; border-radius: .4rem; background: white; color: #0033a0; cursor: pointer; }
+.overview-heading button:disabled { opacity: .6; cursor: wait; }
+.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: .8rem; }
+.metric-card { display: flex; flex-direction: column; gap: .35rem; padding: 1rem; background: white; border-radius: .5rem; border-left: 3px solid #0033a0; box-shadow: 0 1px 4px #00000010; color: #1e293b; text-decoration: none; }
+.metric-card:hover, .metric-card:focus-visible { box-shadow: 0 4px 12px #00000020; }
+.metric-card span { font-weight: 600; font-size: .85rem; }
+.metric-card strong { font-size: 1.8rem; color: #0033a0; }
+.metric-card small, .overview-note { font-size: .8rem; color: #64748b; }
 </style>
